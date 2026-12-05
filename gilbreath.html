@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gilbreath Triangle</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: rgba(16, 20, 29, 0.88);
+    --fg: #e6e9ef;
+    --muted: #8d95a8;
+    --line: #283041;
+    --accent: #ffd166;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--fg);
+    font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  canvas {
+    position: fixed; inset: 0; width: 100vw; height: 100vh; display: block;
+    cursor: grab; touch-action: none;
+  }
+  canvas.drag { cursor: grabbing; }
+  .panel {
+    position: fixed; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 10px 12px;
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  }
+  #hud { top: 12px; right: 12px; width: min(330px, calc(100vw - 24px)); }
+  #hud.min .body { display: none; }
+  .head { display: flex; align-items: center; gap: 8px; }
+  h1 { font-size: 15px; margin: 0; flex: 1; letter-spacing: .01em; }
+  p { margin: 6px 0 0; color: var(--muted); }
+  .row { display: flex; gap: 6px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+  label { color: var(--muted); }
+  select, button {
+    font: inherit; color: var(--fg); background: #1a2030; border: 1px solid var(--line);
+    border-radius: 6px; padding: 3px 8px; cursor: pointer;
+  }
+  button:hover, select:hover { border-color: #3d4760; }
+  #toggle { padding: 0 7px; line-height: 20px; }
+  #legend { bottom: 12px; right: 12px; display: flex; flex-wrap: wrap; gap: 4px 10px; max-width: min(330px, calc(100vw - 24px)); font-size: 12px; }
+  .sw { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+  .sw i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; border: 1px solid rgba(255,255,255,.12); }
+  #tip {
+    position: fixed; pointer-events: none; padding: 5px 8px; font-size: 12px;
+    background: rgba(10,12,18,.94); border: 1px solid var(--line); border-radius: 6px;
+    white-space: nowrap; display: none; font-variant-numeric: tabular-nums;
+  }
+  #busy {
+    position: fixed; inset: 0; display: none; place-items: center;
+    background: rgba(11,14,20,.6); font-size: 15px;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="hud" class="panel">
+  <div class="head">
+    <h1>Gilbreath Triangle</h1>
+    <button id="toggle" title="Collapse panel">–</button>
+  </div>
+  <div class="body">
+    <p>Top row: the primes. Each row below is the absolute difference of neighbouring entries above.</p>
+    <div class="row">
+      <label for="n">Primes</label>
+      <select id="n">
+        <option value="10000" selected>10,000</option><option value="100000">100,000</option><option value="1000000">1,000,000</option>
+      </select>
+      <label for="layout">Layout</label>
+      <select id="layout">
+        <option value="stag" selected>Triangle</option>
+        <option value="grid">Staircase</option>
+      </select>
+    </div>
+    <div class="row">
+      <button id="zin" title="Zoom in (+)">＋</button>
+      <button id="zout" title="Zoom out (−)">－</button>
+      <button id="home" title="Back to the top-left corner (0)">Top</button>
+      <button id="fit" title="Show the whole triangle (F)">Fit all</button>
+      <button id="read" title="Zoom until numbers show">Numbers</button>
+      <button id="gap" title="Jump to the largest gap between consecutive primes">Biggest gap</button>
+      <button id="gap2" title="Jump to the second-largest gap between consecutive primes">2nd biggest gap</button>
+    </div>
+  </div>
+</div>
+
+<div id="legend" class="panel"></div>
+<div id="tip"></div>
+<div id="busy">Computing triangle…</div>
+
+<script>
+(() => {
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+  const off = document.createElement('canvas');
+  const octx = off.getContext('2d');
+  const tip = document.getElementById('tip');
+
+  // ---------- colours ----------
+  const BG = '#0b0e14';
+  // bucket -> [cell colour, text colour, legend label]
+  const BUCKETS = [
+    ['#1c2332', '#7d879c', '0'],
+    ['#ffd166', '#1a1400', '1'],
+    ['#2a9d8f', '#f2fffd', '2'],
+    ['#3a86ff', '#ffffff', '4'],
+    ['#7b5cff', '#ffffff', '6'],
+    ['#c04ee0', '#ffffff', '8'],
+    ['#ff4f9a', '#ffffff', '10–12'],
+    ['#ff6b35', '#ffffff', '14–18'],
+    ['#ffa62b', '#1d1000', '20–30'],
+    ['#fff1cf', '#2a2000', '32+'],
+    ['#4a5468', '#f3f5f9', 'prime'],
+  ];
+  const PRIME_B = 10;
+  function bucket(v) {
+    if (v <= 2) return v;
+    if (v <= 8) return 1 + (v >> 1); // 4->3, 6->4, 8->5
+    if (v <= 12) return 6;
+    if (v <= 18) return 7;
+    if (v <= 30) return 8;
+    return 9;
+  }
+  function hex32(h) {
+    const r = parseInt(h.slice(1, 3), 16), g = parseInt(h.slice(3, 5), 16), b = parseInt(h.slice(5, 7), 16);
+    return ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0; // little-endian RGBA
+  }
+  const BG32 = hex32(BG);
+  const pal = new Uint32Array(256);
+  const bucketOf = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) { bucketOf[v] = bucket(v); pal[v] = hex32(BUCKETS[bucketOf[v]][0]); }
+  const PRIME32 = hex32(BUCKETS[PRIME_B][0]);
+
+  document.getElementById('legend').innerHTML = BUCKETS.map(
+    ([c, , l]) => `<span class="sw"><i style="background:${c}"></i>${l}</span>`).join('');
+
+  // ---------- data ----------
+  function firstPrimes(n) {
+    const lim = n < 6 ? 15 : Math.ceil(n * (Math.log(n) + Math.log(Math.log(n)))) + 10;
+    const comp = new Uint8Array(lim + 1), out = new Uint32Array(n);
+    let k = 0;
+    for (let i = 2; i <= lim && k < n; i++) {
+      if (comp[i]) continue;
+      out[k++] = i;
+      for (let j = i * i; j <= lim; j += i) comp[j] = 1;
+    }
+    return out;
+  }
+
+  // A million primes make a 500-billion-cell triangle, far too big to store. But values
+  // above 2 only survive the first K rows (K ≈ 150). From row K on, every entry is 1
+  // (first column) or 0/2, and |a − b| on {0, 2} is just XOR. So:
+  //  • rows ≤ K are kept: as bytes while dense with big values, otherwise as a bitset
+  //    (bit = value is 2) plus a short sorted list of the few entries that aren't 0 or 2;
+  //  • deeper rows are bitsets rebuilt on demand. Stepping 2^m rows is one pass
+  //    (b[i] XOR b[i + 2^m]), starting from checkpoints saved every CP rows or from a
+  //    recently computed row.
+  let gapAt = [0, 0]; // positions of the largest and second-largest prime gaps (ties: earliest first)
+  let N = 0, K = 0, CP = 64, primes, band, checkpoints = [];
+  const rowCache = new Map(), CACHE_BYTES = 64 << 20;
+  let cacheBytes = 0;
+  const wordsFor = r => ((N - r + 31) >> 5) + 2;
+  const bit = (b, c) => (b[c >> 5] >>> (c & 31)) & 1;
+
+  // out[i] = a[i] XOR a[i + k]  (safe in place; out may be shorter than a)
+  function stepBy(a, k, out) {
+    const ws = k >>> 5, bs = k & 31, La = a.length, L = out.length;
+    for (let w = 0; w < L; w++) {
+      const i = w + ws, lo = i < La ? a[i] : 0;
+      const sh = bs === 0 ? lo : (lo >>> bs) | ((i + 1 < La ? a[i + 1] : 0) << (32 - bs));
+      out[w] = a[w] ^ sh;
+    }
+    return out;
+  }
+
+  function packRow(row, r) {
+    let ex = 0;
+    for (let i = 0; i < row.length; i++) if (row[i] !== 0 && row[i] !== 2) ex++;
+    if (ex * 8 > row.length) return { bytes: row };
+    const bits = new Uint32Array(wordsFor(r)), exMask = new Uint32Array(bits.length);
+    const exCols = new Int32Array(ex), exVals = new Uint8Array(ex);
+    for (let i = 0, j = 0; i < row.length; i++) {
+      const v = row[i];
+      if (v === 2) bits[i >> 5] |= 1 << (i & 31);
+      else if (v !== 0) { exMask[i >> 5] |= 1 << (i & 31); exCols[j] = i; exVals[j++] = v; }
+    }
+    return { bits, exMask, exCols, exVals };
+  }
+  function exValue(row, c) {
+    const a = row.exCols;
+    let lo = 0, hi = a.length - 1;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < c) lo = m + 1; else hi = m; }
+    return row.exVals[lo];
+  }
+
+  function build(n) {
+    N = n;
+    CP = n >= 500000 ? 2048 : 64;
+    primes = firstPrimes(n);
+    rowCache.clear(); cacheBytes = 0;
+    let g1 = -1, g2 = -1, i1 = 0, i2 = 0;
+    for (let i = 0; i < n - 1; i++) {
+      const g = primes[i + 1] - primes[i];
+      if (g > g1) { g2 = g1; i2 = i1; g1 = g; i1 = i; }
+      else if (g > g2) { g2 = g; i2 = i; }
+    }
+    gapAt = [i1, i2];
+    // byte rows until every entry after the first is 0 or 2 (gaps < 256 for these sizes)
+    band = [null];
+    let row = new Uint8Array(n - 1);
+    for (let i = 0; i < n - 1; i++) row[i] = primes[i + 1] - primes[i];
+    let r = 1, last;
+    for (;;) {
+      let m = 0;
+      for (let i = 1; i < row.length; i++) if (row[i] > m) m = row[i];
+      if (m <= 2 || row.length <= 1) { last = row; break; }
+      band[r] = packRow(row, r);
+      const next = new Uint8Array(row.length - 1);
+      for (let i = 0; i < next.length; i++) { const d = row[i + 1] - row[i]; next[i] = d < 0 ? -d : d; }
+      row = next; r++;
+    }
+    K = r;
+    // row K and below: bitsets (column 0 is always 1 and handled separately)
+    const base = new Uint32Array(wordsFor(K));
+    for (let c = 1; c < last.length; c++) if (last[c] === 2) base[c >> 5] |= 1 << (c & 31);
+    checkpoints = [base];
+    for (let i = 1; K + i * CP < n; i++)
+      checkpoints[i] = stepBy(checkpoints[i - 1], CP, new Uint32Array(wordsFor(K + i * CP)));
+  }
+
+  function bitRow(r) {
+    const d = r - K, rem = d % CP;
+    if (rem === 0) return checkpoints[d / CP];
+    let b = rowCache.get(r);
+    if (b) return b;
+    b = new Uint32Array(wordsFor(r));
+    // one pass from a recently computed row 2^m above, if there is one
+    let done = false;
+    for (let m = 1; m <= rem; m <<= 1) {
+      const src = m === rem ? checkpoints[(d - rem) / CP] : rowCache.get(r - m);
+      if (src) { stepBy(src, m, b); done = true; break; }
+    }
+    if (!done) {
+      b.set(checkpoints[(d - rem) / CP].subarray(0, b.length));
+      for (let m = 1; m < CP; m <<= 1) if (rem & m) stepBy(b, m, b);
+    }
+    rowCache.set(r, b); cacheBytes += b.byteLength;
+    for (const [key, v] of rowCache) {
+      if (cacheBytes <= CACHE_BYTES || key === r) break;
+      rowCache.delete(key); cacheBytes -= v.byteLength;
+    }
+    return b;
+  }
+
+  function valueAt(r, c) {
+    if (r === 0) return primes[c];
+    if (r < K) {
+      const row = band[r];
+      if (row.bytes) return row.bytes[c];
+      return bit(row.exMask, c) ? exValue(row, c) : bit(row.bits, c) * 2;
+    }
+    if (c === 0) return 1;
+    return bit(bitRow(r), c) * 2;
+  }
+
+  // ---------- view ----------
+  let s = 5;            // CSS px per cell
+  let ox = 16, oy = 16; // screen position of cell (0,0)'s top-left corner
+  let stag = true;
+  let W = 0, H = 0, dpr = 1;
+  let img = null, buf = null;
+  const MAX_S = 160;
+  const minS = () => Math.max(0.0002, Math.min(W, H) * 0.92 / N);
+  const shiftK = () => (stag ? 0.5 : 0);
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 3);
+    W = innerWidth; H = innerHeight;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    off.width = W; off.height = H;
+    img = octx.createImageData(W, H);
+    buf = new Uint32Array(img.data.buffer);
+    clampView(); draw();
+  }
+
+  function clampView() {
+    s = Math.min(MAX_S, Math.max(minS(), s));
+    const m = 60;
+    ox = Math.min(W - m, Math.max(m - N * s, ox));
+    oy = Math.min(H - m, Math.max(m - N * s, oy));
+  }
+
+  let pending = false;
+  function draw() { if (!pending) { pending = true; requestAnimationFrame(render); } }
+
+  function render() {
+    pending = false;
+    const inv = 1 / s, gap = s >= 6 ? 1 : 0, k = shiftK();
+    const rowStep = s >= 1 ? 1 : 2 ** Math.floor(Math.log2(1 / s));
+
+    // cell colours: sample one triangle cell per CSS pixel
+    for (let py = 0; py < H; py++) {
+      const o = py * W;
+      const fy = (py + 0.5 - oy) * inv, r = Math.floor(fy);
+      // zoomed out: deep rows snap to a power-of-two grid so each is one pass from the last
+      const rq = r > K && rowStep > 1 ? K + Math.floor((r - K) / rowStep) * rowStep : r;
+      if (r < 0 || r >= N || (gap && (fy - r) * s < gap)) { buf.fill(BG32, o, o + W); continue; }
+      const len = N - r, sh = r * k;
+      const br = r > 0 && r < K ? band[r] : null;
+      const bytes = br && br.bytes, sparse = br && !br.bytes ? br : null, bits = rq >= K ? bitRow(rq) : null;
+      const sbits = sparse && sparse.bits, smask = sparse && sparse.exMask;
+      const x0 = Math.max(0, Math.ceil(ox + sh * s - 0.5));
+      const x1 = Math.min(W, Math.ceil(ox + (sh + len) * s - 0.5));
+      if (x0 >= x1) { buf.fill(BG32, o, o + W); continue; }
+      if (x0 > 0) buf.fill(BG32, o, o + x0);
+      if (x1 < W) buf.fill(BG32, o + x1, o + W);
+      for (let px = x0; px < x1; px++) {
+        const fx = (px + 0.5 - ox) * inv - sh;
+        let c = Math.floor(fx);
+        if (c < 0) c = 0; else if (c >= len) c = len - 1;
+        if (gap && (fx - c) * s < gap) buf[o + px] = BG32;
+        else if (bits) buf[o + px] = c === 0 ? pal[1] : (bits[c >> 5] >>> (c & 31)) & 1 ? pal[2] : pal[0];
+        else if (bytes) buf[o + px] = pal[bytes[c]];
+        else if (sparse) buf[o + px] = (smask[c >> 5] >>> (c & 31)) & 1 ? pal[exValue(sparse, c)] : (sbits[c >> 5] >>> (c & 31)) & 1 ? pal[2] : pal[0];
+        else buf[o + px] = PRIME32;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(off, 0, 0, cv.width, cv.height);
+
+    // numbers: fade in between 13 and 20 px per cell
+    const alpha = Math.min(1, Math.max(0, (s - 13) / 7));
+    if (alpha > 0) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.globalAlpha = alpha;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const r0 = Math.max(0, Math.floor(-oy / s)), r1 = Math.min(N - 1, Math.floor((H - oy) / s));
+      const fonts = [];
+      for (let d = 1; d <= 7; d++) {
+        const fs = Math.min(s * 0.5, (s * 0.9) / (d * 0.62));
+        fonts[d] = fs >= 6.5 ? `600 ${fs.toFixed(1)}px ui-monospace, "SF Mono", Menlo, Consolas, monospace` : null;
+      }
+      let curFont = '', curFill = '';
+      for (let r = r0; r <= r1; r++) {
+        const sh = r * k, len = N - r;
+        const c0 = Math.max(0, Math.floor(-ox / s - sh)), c1 = Math.min(len - 1, Math.floor((W - ox) / s - sh));
+        const y = oy + (r + 0.5) * s;
+        for (let c = c0; c <= c1; c++) {
+          const v = valueAt(r, c), str = String(v), f = fonts[str.length];
+          if (!f) continue;
+          if (f !== curFont) { ctx.font = f; curFont = f; }
+          const fill = BUCKETS[r === 0 ? PRIME_B : bucketOf[v]][1];
+          if (fill !== curFill) { ctx.fillStyle = fill; curFill = fill; }
+          ctx.fillText(str, ox + (c + sh + 0.5) * s, y + s * 0.03);
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // ---------- interaction ----------
+  function zoomAt(x, y, f) {
+    const ns = Math.min(MAX_S, Math.max(minS(), s * f));
+    f = ns / s;
+    ox = x - (x - ox) * f;
+    oy = y - (y - oy) * f;
+    s = ns;
+    clampView(); draw();
+  }
+
+  function cellAt(x, y) {
+    const r = Math.floor((y - oy) / s);
+    if (r < 0 || r >= N) return null;
+    const c = Math.floor((x - ox) / s - r * shiftK());
+    if (c < 0 || c >= N - r) return null;
+    return [r, c];
+  }
+
+  function hover(x, y) {
+    const hit = cellAt(x, y);
+    if (!hit) { tip.style.display = 'none'; return; }
+    const [r, c] = hit, v = valueAt(r, c);
+    tip.innerHTML = r === 0
+      ? `Prime #${(c + 1).toLocaleString()} = <b>${v}</b>`
+      : `Row ${r.toLocaleString()}, position ${c.toLocaleString()}: <b>${v}</b>`;
+    tip.style.display = 'block';
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    tip.style.left = Math.min(x + 14, W - tw - 6) + 'px';
+    tip.style.top = Math.min(y + 16, H - th - 6) + 'px';
+  }
+
+  const pts = new Map();
+  let pinchDist = 0, pinchMid = null;
+  const midDist = () => {
+    const [a, b] = [...pts.values()];
+    return [{ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, Math.hypot(a.x - b.x, a.y - b.y)];
+  };
+
+  cv.addEventListener('pointerdown', e => {
+    cv.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    cv.classList.add('drag');
+    tip.style.display = 'none';
+    if (pts.size === 2) [pinchMid, pinchDist] = midDist();
+  });
+  cv.addEventListener('pointermove', e => {
+    const p = pts.get(e.pointerId);
+    if (!p) { if (e.pointerType === 'mouse') hover(e.clientX, e.clientY); return; }
+    if (pts.size === 1) {
+      ox += e.clientX - p.x; oy += e.clientY - p.y;
+      p.x = e.clientX; p.y = e.clientY;
+      clampView(); draw();
+    } else if (pts.size === 2) {
+      p.x = e.clientX; p.y = e.clientY;
+      const [m, d] = midDist();
+      ox += m.x - pinchMid.x; oy += m.y - pinchMid.y;
+      if (pinchDist > 0) zoomAt(m.x, m.y, d / pinchDist);
+      pinchMid = m; pinchDist = d;
+      clampView(); draw();
+    }
+  });
+  const up = e => {
+    pts.delete(e.pointerId);
+    if (pts.size < 2) pinchDist = 0;
+    if (pts.size === 2) [pinchMid, pinchDist] = midDist();
+    if (!pts.size) cv.classList.remove('drag');
+  };
+  cv.addEventListener('pointerup', up);
+  cv.addEventListener('pointercancel', up);
+  cv.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
+
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? H : 1;
+    const dx = e.deltaX * unit, dy = e.deltaY * unit;
+    if (e.ctrlKey || e.metaKey) {
+      zoomAt(e.clientX, e.clientY, Math.exp(-dy * 0.0075));
+    } else {
+      if (e.shiftKey && !dx) ox -= dy; else { ox -= dx; oy -= dy; }
+      clampView(); draw();
+    }
+    hover(e.clientX, e.clientY);
+  }, { passive: false });
+
+  cv.addEventListener('dblclick', e => zoomAt(e.clientX, e.clientY, e.shiftKey ? 0.5 : 2));
+
+  addEventListener('keydown', e => {
+    if (e.target.tagName === 'SELECT') return;
+    const step = 80;
+    switch (e.key) {
+      case '+': case '=': zoomAt(W / 2, H / 2, 1.4); break;
+      case '-': case '_': zoomAt(W / 2, H / 2, 1 / 1.4); break;
+      case 'ArrowLeft': ox += step; break;
+      case 'ArrowRight': ox -= step; break;
+      case 'ArrowUp': oy += step; break;
+      case 'ArrowDown': oy -= step; break;
+      case '0': goHome(); return;
+      case 'f': case 'F': fitAll(); return;
+      default: return;
+    }
+    e.preventDefault(); clampView(); draw();
+  });
+
+  function goHome() { s = 5; ox = 16; oy = 16; clampView(); draw(); }
+  function fitAll() {
+    s = minS();
+    ox = (W - N * s) / 2; oy = (H - N * s) / 2;
+    clampView(); draw();
+  }
+
+  document.getElementById('zin').onclick = () => zoomAt(W / 2, H / 2, 1.6);
+  document.getElementById('zout').onclick = () => zoomAt(W / 2, H / 2, 1 / 1.6);
+  document.getElementById('home').onclick = goHome;
+  document.getElementById('fit').onclick = fitAll;
+  const jumpToGap = c => {
+    const k = shiftK();
+    s = 34;
+    ox = W / 2 - (c + 0.5 * k + 0.5) * s;   // centre the gap cell (row 1)
+    oy = H * 0.35 - 1 * s;
+    clampView(); draw();
+  };
+  document.getElementById('gap').onclick = () => jumpToGap(gapAt[0]);
+  document.getElementById('gap2').onclick = () => jumpToGap(gapAt[1]);
+  document.getElementById('read').onclick = () => { s = 28; ox = 16; oy = 16; clampView(); draw(); };
+  document.getElementById('toggle').onclick = () => {
+    const hud = document.getElementById('hud');
+    hud.classList.toggle('min');
+    document.getElementById('toggle').textContent = hud.classList.contains('min') ? '+' : '–';
+  };
+
+  document.getElementById('layout').onchange = e => {
+    // keep the cell under the screen centre in place
+    const cy = (H / 2 - oy) / s, cx = (W / 2 - ox) / s - cy * shiftK();
+    stag = e.target.value === 'stag';
+    ox = W / 2 - (cx + cy * shiftK()) * s;
+    clampView(); draw();
+  };
+
+  const busy = document.getElementById('busy');
+  document.getElementById('n').onchange = e => {
+    busy.style.display = 'grid';
+    setTimeout(() => {
+      build(+e.target.value);
+      busy.style.display = 'none';
+      clampView(); draw();
+    }, 30);
+  };
+
+  addEventListener('resize', resize);
+  build(10000);
+  resize();
+})();
+</script>
+</body>
+</html>
